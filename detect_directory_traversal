@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+import argparse
+import gzip
+import json
+import re
+import sys
+from urllib.parse import unquote_plus, urlsplit, parse_qsl
+
+FILE_PARAMS = {
+    "file", "filename", "filepath", "path", "folder", "dir", "directory",
+    "page", "view", "template", "tpl", "theme", "style", "lang", "locale",
+    "include", "inc", "load", "module", "resource", "document", "doc",
+    "download", "image", "img", "src", "config", "log", "data", "target",
+    "dest", "destination", "backup", "db", "database", "read", "show"
+}
+
+SENSITIVE = {
+    "/etc/passwd", "/etc/shadow", "/etc/hosts", "/etc/group", "/etc/issue",
+    "/proc/self/environ", "/proc/self/cmdline", "/proc/version",
+    "/var/log/", "/var/www/", "/home/", "/root/",
+    "boot.ini", "win.ini", "windows/win.ini", "winnt/win.ini",
+    "system32/drivers/etc/hosts", "web.config", "applicationhost.config",
+    ".env", ".git/config", "wp-config.php", "config.php", "database.yml",
+    "id_rsa", "authorized_keys", "shadow", "passwd"
+}
+
+COMBINED_RE = re.compile(
+    r'^(?P<ip>\S+) \S+ \S+ \[(?P<time>[^\]]+)\] '
+    r'"(?P<request>[^"]*)" (?P<status>\d{3}) (?P<size>\S+) '
+    r'"(?P<referer>[^"]*)" "(?P<agent>[^"]*)"'
+)
+
+REQUEST_RE = re.compile(
+    r'^(?P<method>[A-Z]+)\s+(?P<target>\S+)\s+HTTP/[0-9.]+$',
+    re.IGNORECASE
+)
+
+RAW_PARAM_RE = re.compile(
+    r'(?i)(?:^|[?&;\s"\'])'
+    r'([a-z0-9_.-]{1,80})='
+    r'([^&\s"\'<>]*)'
+)
+
+TRAVERSAL_SEGMENT_RE = re.compile(r'(^|/)\.\.(/|$)')
+ENCODED_DOTDOT_RE = re.compile(r'(?i)(%2e%2e|%252e%252e|%u002e%u002e)')
+MIXED_TRAVERSAL_RE = re.compile(r'(?i)(\.\.%2f|\.\.%5c|%2e%2e/|%2e%2e%5c|%252e%252e)')
+OVERLONG_RE = re.compile(r'(?i)(%c0%ae|%c0%af|%e0%80%ae|%e0%80%af)')
+WINDOWS_ABS_RE = re.compile(r'(?i)([a-z]:[/\\](windows|winnt|users|documents and settings|program files))')
+UNIX_ABS_RE = re.compile(r'(?i)^/(etc|proc|var|home|root)/')
+FILE_SCHEME_RE = re.compile(r'(?i)^file:/+')
+
+def open_log(path):
+    if path == "-":
+        return sys.stdin
+    if path.endswith(".gz"):
+        return gzip.open(path, "rt", errors="ignore")
+    return open(path, "r", errors="ignore")
+
+def decode_unicode(value):
+    def repl(match):
+        try:
+            return chr(int(match.group(1), 16))
+        except Exception:
+            return match.group(0)
+    return re.sub(r'(?i)%u([0-9a-f]{4})', repl, value)
+
+def decode_many(value, rounds=8):
+    value = decode_unicode(value)
+    for _ in range(rounds):
+        new_value = unquote_plus(value)
+        new_value = decode_unicode(new_value)
+        if new_value == value:
+            break
+        value = new_value
+    return value
+
+def normalize(value):
+    decoded = decode_many(value)
+    decoded = decoded.replace("\\", "/")
+    decoded = decoded.replace("\x00", "")
+    return decoded
+
+def parse_log(line):
+    match = COMBINED_RE.match(line)
+
+    if not match:
+        return {
+            "parsed": False,
+            "ip": "-",
+            "time": "-",
+            "method": "-",
+            "target": line.strip(),
+            "status": "-",
+            "referer": "-",
+            "agent": "-",
+            "request": line.strip()
+        }
+
+    request = match.group("request")
+    request_match = REQUEST_RE.match(request)
+
+    method = "-"
+    target = request
+
+    if request_match:
+        method = request_match.group("method")
+        target = request_match.group("target")
+
+    return {
+        "parsed": True,
+        "ip": match.group("ip"),
+        "time": match.group("time"),
+        "method": method,
+        "target": target,
+        "status": match.group("status"),
+        "referer": match.group("referer"),
+        "agent": match.group("agent"),
+        "request": request
+    }
+
+def evidence(raw_value, param_name="-"):
+    decoded = normalize(raw_value)
+    low = decoded.lower()
+    raw_low = raw_value.lower()
+
+    reasons = []
+    score = 0
+
+    traversal = False
+    encoded_traversal = False
+    sensitive = False
+    absolute_path = False
+    file_scheme = False
+    windows_path = False
+
+    if TRAVERSAL_SEGMENT_RE.search(decoded):
+        traversal = True
+        score += 4
+        reasons.append("decoded ../ traversal")
+
+    if ENCODED_DOTDOT_RE.search(raw_value) or MIXED_TRAVERSAL_RE.search(raw_value):
+        encoded_traversal = True
+        score += 4
+        reasons.append("encoded traversal")
+
+    if OVERLONG_RE.search(raw_value):
+        encoded_traversal = True
+        score += 4
+        reasons.append("overlong encoded traversal")
+
+    if FILE_SCHEME_RE.search(decoded):
+        file_scheme = True
+        score += 5
+        reasons.append("file URI scheme")
+
+    if WINDOWS_ABS_RE.search(decoded):
+        windows_path = True
+        absolute_path = True
+        score += 5
+        reasons.append("absolute Windows path")
+
+    if UNIX_ABS_RE.search(decoded):
+        absolute_path = True
+        score += 5
+        reasons.append("absolute Unix sensitive path")
+
+    for marker in SENSITIVE:
+        if marker in low:
+            sensitive = True
+            score += 6
+            reasons.append("sensitive target: " + marker)
+
+    if "%00" in raw_low:
+        score += 2
+        reasons.append("null byte bypass")
+
+    if "%0a" in raw_low or "%0d" in raw_low or "%09" in raw_low:
+        score += 1
+        reasons.append("encoded control character")
+
+    file_like_param = param_name.lower() in FILE_PARAMS
+
+    high_confidence = False
+
+    if sensitive and (traversal or encoded_traversal or absolute_path or file_scheme):
+        high_confidence = True
+
+    if file_like_param and sensitive:
+        high_confidence = True
+
+    if file_like_param and (traversal or encoded_traversal) and score >= 8:
+        high_confidence = True
+
+    if (file_scheme or windows_path) and sensitive:
+        high_confidence = True
+
+    medium_confidence = False
+
+    if not high_confidence:
+        if file_like_param and (traversal or encoded_traversal):
+            medium_confidence = True
+        elif sensitive and score >= 6:
+            medium_confidence = True
+
+    return {
+        "decoded": decoded,
+        "score": score,
+        "reasons": sorted(set(reasons)),
+        "high": high_confidence,
+        "medium": medium_confidence
+    }
+
+def scan_url_text(text, source):
+    findings = []
+
+    decoded_text = decode_many(text)
+
+    try:
+        split = urlsplit(decoded_text)
+        path = split.path
+        query = split.query
+    except Exception:
+        path = decoded_text
+        query = ""
+
+    ev = evidence(path, "path")
+
+    if ev["high"] or ev["medium"]:
+        findings.append({
+            "source": source,
+            "type": "path",
+            "param": "-",
+            "value": ev["decoded"],
+            "score": ev["score"],
+            "reasons": ev["reasons"],
+            "confidence": "HIGH" if ev["high"] else "MEDIUM"
+        })
+
+    try:
+        params = parse_qsl(query, keep_blank_values=True)
+    except Exception:
+        params = []
+
+    for name, value in params:
+        ev = evidence(value, name)
+
+        if ev["high"] or ev["medium"]:
+            findings.append({
+                "source": source,
+                "type": "query parameter",
+                "param": name,
+                "value": ev["decoded"],
+                "score": ev["score"],
+                "reasons": ev["reasons"],
+                "confidence": "HIGH" if ev["high"] else "MEDIUM"
+            })
+
+    for match in RAW_PARAM_RE.finditer(decoded_text):
+        name = match.group(1)
+        value = match.group(2)
+
+        ev = evidence(value, name)
+
+        if ev["high"] or ev["medium"]:
+            findings.append({
+                "source": source,
+                "type": "raw parameter",
+                "param": name,
+                "value": ev["decoded"],
+                "score": ev["score"],
+                "reasons": ev["reasons"],
+                "confidence": "HIGH" if ev["high"] else "MEDIUM"
+            })
+
+    return findings
+
+def unique(findings):
+    seen = set()
+    output = []
+
+    for item in findings:
+        key = (
+            item["source"],
+            item["type"],
+            item["param"],
+            item["value"],
+            item["confidence"]
+        )
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+        output.append(item)
+
+    return output
+
+def print_text(filename, line_no, meta, finding, raw):
+    print("=" * 120)
+    print("FILE:       " + filename)
+    print("LINE:       " + str(line_no))
+    print("CONFIDENCE: " + finding["confidence"])
+    print("SCORE:      " + str(finding["score"]))
+    print("IP:         " + meta["ip"])
+    print("TIME:       " + meta["time"])
+    print("METHOD:     " + meta["method"])
+    print("STATUS:     " + meta["status"])
+    print("SOURCE:     " + finding["source"])
+    print("TYPE:       " + finding["type"])
+    print("PARAM:      " + finding["param"])
+    print("VALUE:      " + finding["value"])
+    print("REASON:     " + ", ".join(finding["reasons"]))
+    print("RAW:        " + raw.rstrip())
+
+def print_json(filename, line_no, meta, finding, raw):
+    record = {
+        "file": filename,
+        "line": line_no,
+        "confidence": finding["confidence"],
+        "score": finding["score"],
+        "ip": meta["ip"],
+        "time": meta["time"],
+        "method": meta["method"],
+        "status": meta["status"],
+        "source": finding["source"],
+        "type": finding["type"],
+        "param": finding["param"],
+        "value": finding["value"],
+        "reasons": finding["reasons"],
+        "raw": raw.rstrip()
+    }
+
+    print(json.dumps(record, ensure_ascii=False))
+
+def main():
+    parser = argparse.ArgumentParser(description="High-confidence directory traversal detector for web access logs.")
+    parser.add_argument("logs", nargs="+", help="Log files to scan. Supports .gz. Use - for stdin.")
+    parser.add_argument("--include-medium", action="store_true", help="Also show medium-confidence findings.")
+    parser.add_argument("--only-success", action="store_true", help="Only show HTTP 200 or 206 responses.")
+    parser.add_argument("--json", action="store_true", help="Output JSON lines.")
+    args = parser.parse_args()
+
+    for filename in args.logs:
+        try:
+            with open_log(filename) as handle:
+                for line_no, raw in enumerate(handle, 1):
+                    meta = parse_log(raw)
+
+                    if args.only_success and meta["status"] not in {"200", "206"}:
+                        continue
+
+                    sources = [
+                        ("request-target", meta["target"]),
+                        ("referer", meta["referer"]),
+                        ("user-agent", meta["agent"]),
+                    ]
+
+                    if not meta["parsed"]:
+                        sources.append(("raw-line", raw))
+
+                    findings = []
+
+                    for source_name, text in sources:
+                        if not text or text == "-":
+                            continue
+
+                        findings.extend(scan_url_text(text, source_name))
+
+                    findings = unique(findings)
+
+                    for finding in findings:
+                        if finding["confidence"] == "MEDIUM" and not args.include_medium:
+                            continue
+
+                        if args.json:
+                            print_json(filename, line_no, meta, finding, raw)
+                        else:
+                            print_text(filename, line_no, meta, finding, raw)
+
+        except FileNotFoundError:
+            print("[ERROR] File not found: " + filename, file=sys.stderr)
+
+        except PermissionError:
+            print("[ERROR] Permission denied: " + filename, file=sys.stderr)
+
+if __name__ == "__main__":
+    main()
